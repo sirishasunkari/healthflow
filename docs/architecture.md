@@ -291,3 +291,68 @@ Interview terms:
 | Fail fast | Configuration errors surface at startup, not on the first user request |
 
 **What to say:** "Program.cs is the composition root. `CreateBuilder` loads configuration from appsettings, the environment-specific file, environment variables and command-line arguments. I register services in the DI container: controllers, a scoped EF Core DbContext with its connection string, ProblemDetails and a custom exception handler that maps SQL failures to 503. After `Build`, I create a scope to make sure the database exists. Then I configure the middleware pipeline, exception handler first so every failure becomes a clean ProblemDetails response without internal details, then routing to controllers. `Run` starts Kestrel listening."
+
+## 9. Milestone 2 design — async processing with a durable queue (Planned)
+
+Problem: processing takes 5–30 s, but the ack must be under 200 ms, an accepted record must never be lost, and at ~350 writes/s × 30 s about 10,000 requests would be held open. Recognition cue: work takes longer than the caller can wait → decouple with a queue.
+
+```mermaid
+sequenceDiagram
+    participant H as Hospital
+    participant A as API
+    participant S as SQL
+    participant Q as Queue (Service Bus)
+    participant W as Worker
+    H->>A: PUT /api/hospitals/H1/patients/P1
+    A->>S: insert Operation (Pending)
+    A->>Q: send message (operationId)
+    A-->>H: 202 Accepted + Location /api/operations/{id}
+    Q->>W: deliver message
+    W->>W: process 5–30 s
+    alt success
+        W->>S: upsert PatientRecord + Operation Succeeded
+    else business rule failure
+        W->>S: Operation Failed + reasons (no retry)
+    else transient failure
+        W->>Q: abandon → retry with backoff → DLQ after N tries
+    end
+    H->>A: GET /api/operations/{id}
+    A-->>H: Pending / Succeeded / Failed
+```
+
+| Part | Milestone 1 | Milestone 2 |
+|---|---|---|
+| `PUT` | 201/200 after saving | 202 Accepted + `Location: /api/operations/{id}` |
+| Status | — | `GET /api/operations/{operationId}` |
+| Entity | — | Operation: OperationId, HospitalId, PatientId, Status, Errors, CreatedAt, CompletedAt |
+| Processing | In the request | .NET Worker Service reading the queue |
+| Shared logic | Controller | Application service used by API and worker |
+| Azure | — | Service Bus queue; worker on Container Apps or Functions |
+
+| Alternative | Verdict |
+|---|---|
+| Stay synchronous, scale the API | Does not fix the 30 s wait |
+| In-process background task | Loses accepted records on restart (demonstrated on purpose) |
+| Database table as queue | Fine small; polling and lock contention at scale |
+| Service Bus | Chosen: durable, retries, DLQ, sessions for ordering |
+| Event Hubs / Kafka | For streams and replay; overkill for per-record commands |
+| Storage Queues | Cheaper; no sessions, weaker DLQ |
+
+| Gain | Cost |
+|---|---|
+| Ack in ~20 ms | Client polls for status (or webhook) |
+| Intake survives DB/worker outages | Eventual consistency (seconds) |
+| Workers autoscale on queue length | At-least-once delivery → idempotent worker needed (M3) |
+| Failures isolated in DLQ | DLQ depth and queue age must be monitored |
+
+| Failure | Expected behaviour |
+|---|---|
+| Worker crashes mid-record | Lock expires, message redelivered, no loss |
+| Duplicate delivery | Worker skips when the operation already succeeded (M3) |
+| Invalid record | Operation Failed with reasons, not retried |
+| Transient error | Retry with backoff, then DLQ + alert |
+| API crashes between DB write and send | Dual-write problem → outbox pattern (M3) |
+
+**What to say:** "Processing takes up to 30 seconds but the ack must be under 200 ms, so I decouple intake from processing. The API validates the shape, records an operation as pending, puts a message on a durable Service Bus queue and returns 202 with a status URL. Workers process at their own pace and autoscale on queue length. Failures retry with backoff and land in a dead-letter queue. Delivery is at-least-once, so the worker must be idempotent, and I use the outbox pattern to avoid losing a message between the database write and the send."
+
+Follow-ups: the queue goes down, what happens to intake? Two updates for one patient processed out of order? Alternatives to polling (webhooks, SignalR, long polling)? Transfer: video upload → transcoding, order → fulfilment, report generation.
