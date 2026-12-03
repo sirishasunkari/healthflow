@@ -4,7 +4,7 @@ A local-first learning project: a centralized healthcare data processing platfor
 
 **Synthetic data only. Never use real patient information.**
 
-Requirements (functional, non-functional, estimates): [docs/requirements.md](docs/requirements.md). Architecture, request flows and file map: [docs/architecture.md](docs/architecture.md).
+Requirements (functional, non-functional, estimates): [docs/requirements.md](docs/requirements.md). Architecture, request flows and class map: [docs/architecture.md](docs/architecture.md). Whiteboard and revision practice: [docs/interview-guide.md](docs/interview-guide.md).
 
 ## Prerequisites
 
@@ -34,7 +34,7 @@ If `registry.npmjs.org` is not reachable from your machine, put a local, git-ign
 
 Submissions are processed through a session-enabled Service Bus queue. Without it the API still accepts submissions (202), but they stay `Pending`.
 
-1. Create a Service Bus namespace (Standard tier or higher, for sessions) and a queue `patient-submissions` with sessions enabled.
+1. For an approved cloud integration test, create a Service Bus namespace (Standard tier or higher, for sessions) and a queue `patient-submissions` with sessions enabled.
 2. Give your Azure user the **Azure Service Bus Data Owner** role on the namespace (no keys are used).
 3. Create a git-ignored `HealthFlow.Api\appsettings.Local.json`:
 
@@ -43,6 +43,12 @@ Submissions are processed through a session-enabled Service Bus queue. Without i
    ```
 
 4. Sign in with `az login` in the terminal that starts the API (Development uses the Azure CLI credential).
+
+### Lab cost controls
+
+Run the UI, API and LocalDB locally. With no namespace configured you can practice intake, status and reads; new operations remain Pending. The current app uses Azure identity for Service Bus. A local Service Bus emulator needs Docker and an emulator-compatible client configuration, so treat it as a separate setup.
+
+For a cloud session test, estimate spend first, use an approved personal subscription and dedicated resource group, and keep the namespace only for the test window. Standard is the lowest Azure Service Bus tier that supports sessions. Standard can charge while idle, and its base charge is assessed per subscription. Before cleanup, check for shared queues and required messages, save recreation settings and preserve any required data. Obtain explicit approval for deletion, then verify the namespace is gone and review actual charges after billing data refreshes. See [message sessions](https://learn.microsoft.com/en-us/azure/service-bus-messaging/message-sessions) and [Service Bus billing](https://learn.microsoft.com/en-us/azure/service-bus-messaging/service-bus-pricing-billing).
 
 ## Run
 
@@ -71,6 +77,7 @@ The UI calls `/api/...` on its own origin. The Vite dev server proxies `/api/*` 
 | `PUT /api/hospitals/{hospitalId}/patients/{patientId}` | 202 accepted + operation id, 400 invalid, 503 database unavailable |
 | `GET /api/operations/{operationId}` | 200 Pending / Succeeded / Failed (+ errors), 404 |
 | `GET /api/hospitals/{hospitalId}/patients/{patientId}` | 200, 404, 503 |
+| `GET /api/hospitals/{hospitalId}/patients` | 200 with an unpaginated array, 503 |
 
 ## Milestone history
 

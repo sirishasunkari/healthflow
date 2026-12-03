@@ -1,6 +1,6 @@
 # HealthFlow requirements
 
-Every requirement names its target, where it is enforced and how it is proven. **Proven** means measured locally (see [progress](#status)); **Planned** means designed, not built yet. Targets are illustrative design targets, not production measurements.
+Every requirement names its target, where it is enforced and how it is proven. **Verified** refers to a recorded check in the stated environment (see [status](#status)); **planned** items still require implementation or evidence. Targets are illustrative design targets, not production measurements.
 
 ## Problem
 
@@ -27,11 +27,11 @@ A central platform receives patient records from many hospitals, validates and p
 
 | Endpoint | Result | Status |
 |---|---|---|
-| `PUT /api/hospitals/{hospitalId}/patients/{patientId}` | 201 created, 200 updated, 400 invalid, 409 concurrent create, 503 database unavailable | Proven (M1, synchronous) |
-| `GET /api/hospitals/{hospitalId}/patients/{patientId}` | 200, 404, 503 | Proven (M1) |
-| `GET /api/hospitals/{hospitalId}/patients` | 200 with array (empty when none) | Built (M1) |
-| `PUT` returns `202 Accepted` + operation ID | Fast ack, async processing | Planned (M2) |
-| `GET /api/operations/{operationId}` | Pending / succeeded / failed + reasons | Planned (M2) |
+| `PUT /api/hospitals/{hospitalId}/patients/{patientId}` | 202 + operation ID and Location after SQL commit; 400 invalid shape, 503 handled SQL failure | Implemented M2; recorded 202 smoke check |
+| `GET /api/operations/{operationId}` | 200 with Pending / Succeeded / Failed and optional errors; 404 unknown GUID | Implemented M2; recorded success and business failure |
+| `GET /api/hospitals/{hospitalId}/patients/{patientId}` | Latest committed version: 200, 404, 503 | Implemented; baseline M1 checks and M2 version check |
+| `GET /api/hospitals/{hospitalId}/patients` | 200 with unpaginated array, 503 on handled SQL failure | Implemented; M1 compile verified |
+| `GET /api/health` | 200 with API reachability response | Implemented; SQL and broker readiness are separate |
 
 ### Data
 
@@ -39,6 +39,7 @@ A central platform receives patient records from many hospitals, validates and p
 |---|---|---|
 | PatientRecord | (HospitalId, HospitalPatientId), unique | Current version of one hospital's record |
 | Submission / Operation | OperationId | Status of one submitted update (M2) |
+| OutboxMessage | Same GUID as Operation | Serialized submission, session ID, send marker (M2) |
 | Hospital | HospitalId | Tenant; owns its records (M5) |
 | AuditEvent | Id | Who read or changed what, when (M5) |
 
@@ -51,16 +52,23 @@ A central platform receives patient records from many hospitals, validates and p
 
 ### Edge cases
 
-- Two requests create the same new patient at the same time → one row, the other gets 409 or 200.
-- The same update is sent twice → same result (idempotent PUT).
-- Updates for one patient arrive out of order → newest wins (M3–4).
-- The database is down → 503, retry later; with M2 the queue keeps accepting.
+- Concurrent intake requests get distinct operation IDs. SQL enforces one row per hospital/patient; the version guard protects the current state.
+- Repeated broker delivery of an already-terminal operation skips processing. Repeated HTTP submission creates a new operation.
+- A lower or equal version completes Succeeded without overwriting the record.
+- SQL unavailable means intake cannot accept durably. If only the broker is unavailable, healthy SQL can retain new Pending work in the outbox.
 
 ### Out of scope (v1)
 
 Linking the same person across hospitals (master patient index), analytics, bulk export, partial updates (PATCH).
 
-### Acceptance criteria (M1)
+### Acceptance criteria (M2)
+
+- A valid submission returns 202 and a status URL after recording both intake rows.
+- A processed valid submission becomes Succeeded and GET returns the committed version. Submit v3 then v2 and verify GET retains v3.
+- A future birth date passes shape validation, then ends Failed with a reason.
+- Rehearse relay and worker interruption, duplicate delivery, DLQ exhaustion and database outage. See [architecture](architecture.md#failure-behavior-and-proof) for current evidence.
+
+### Historical acceptance criteria (M1)
 
 - Given no record H1/P1, when PUT H1/P1, then 201 and the record is readable.
 - Given H1/P1 exists, when PUT H1/P1 with new data, then 200 and GET returns the new data.
@@ -85,16 +93,16 @@ Current-state storage depends on the number of distinct patients, not updates; h
 
 | Category | Target | Enforced by | Proven by | Status |
 |---|---|---|---|---|
-| Ack latency | p99 < 200 ms | M1: synchronous save; M2: validate, enqueue, return 202 | Load test p99 | M1 baseline; Planned (M2) |
-| Freshness | Readable within 60 s | Worker pool sized by queue length (autoscale) | Queue age stays < 60 s at peak | Planned (M2) |
+| Ack latency | p99 < 200 ms | Validate and commit the intake transaction, then return 202 | Load test p99 | M2 smoke ~12 ms; percentile pending |
+| Freshness | Readable within 60 s | Relay and worker, scale on queue age when justified | Measure accepted-to-committed latency at peak | M2 smoke ~6 s; load evidence pending |
 | Read latency | p99 < 100 ms | Read by indexed key; replica or cache if needed | Load test p99 | Planned measurement |
 | Throughput | ~350 writes/s, ~1,750 reads/s peak | Scale-out API and workers; queue absorbs bursts | Load test | Planned |
-| Durability | Accepted record never lost | M1: SQL transaction; M2: ack only after durable enqueue; DLQ | Kill worker mid-processing → redelivered | Partly proven (M1 restart test) |
-| Consistency | Per-patient ordering; no stale overwrite; eventual reads within 60 s | Unique key (M1); session/partition by patient + version check (M3–4) | Race test; out-of-order test | Unique key proven (race 5×) |
-| Idempotency | Same submission twice = one effect | PUT upsert (M1); idempotent consumer (M3) | Replay test | PUT proven |
-| Concurrency | No duplicate patient rows | Unique index (HospitalId, HospitalPatientId) | 2 concurrent PUTs × 5 → always 1 row | Proven (M1) |
-| Availability | 99.9% intake | Multiple instances, zones; queue decouples intake from processing | Stop DB → intake still accepts (M2) | Planned |
-| Reliability | Degrade, do not crash | 503 ProblemDetails on SQL failure (M1); retries + backoff, DLQ (M3) | DB offline test | 503 proven (M1) |
+| Durability | Accepted work is recoverable | Atomic operation/outbox commit; worker commits before settlement | Kill relay/worker at boundaries; reconcile DLQ | Implemented path; failure drills pending |
+| Consistency | Per-patient ordering; no stale overwrite; eventual reads within 60 s | Sessions in broker order; SQL version guard | Confirm v3 then v2, replay and race tests | v3 retained in M2 smoke; broader validation pending |
+| Idempotency | Replay produces one effect | Operation-state guard and source version check | Replay and ambiguous HTTP timeout tests | Consumer guard implemented; HTTP deduplication pending |
+| Concurrency | One record per hospital/patient | Unique index, session worker and version guard | Concurrent writes, including first insert | M1 single-row race evidence; M2 concurrency drill pending |
+| Availability | 99.9% intake | SQL is on the intake path; broker outage can accumulate outbox work | Separate SQL and broker outage tests | SLO proof pending |
+| Reliability | Surface outages and recover queued work | HTTP 503 for handled SQL errors; relay retries, worker abandons on exception | Offline DB, relay recovery, DLQ and Pending reconciliation tests | M1 503 verified; M2 drills and DLQ handling pending |
 | Disaster recovery | RPO ≤ 5 min, RTO ≤ 1 h (design target) | Azure SQL geo-replication, Service Bus geo-DR | Design only | Planned (M6) |
 | Authentication | Every caller authenticated | Entra ID: client credentials (hospitals), OIDC (users) | No token → 401 | Planned (M5) |
 | Authorization | Hospital sees only its own data; apps by role/consent | Token claims + row filter by hospital | Other hospital's data → 403 | Planned (M5) |
@@ -102,7 +110,7 @@ Current-state storage depends on the number of distinct patients, not updates; h
 | Privacy | Synthetic data only; no PII in logs; audit every read | Logging policy, AuditEvent | Log check | Synthetic data (M1); rest Planned |
 | Observability | Trace one request end to end; alert on SLOs | OpenTelemetry → Application Insights | Follow one trace | Planned (M5) |
 | Deployability | Repeatable, no manual steps | EF migrations, IaC | Deploy from scratch | Planned (M6) |
-| Cost | Smallest tiers, scale to zero where possible | Container Apps / Functions consumption | Cost estimate | Planned (M6) |
+| Cost | Minimize recurring lab spend | Local development and temporary Standard Service Bus only when cloud sessions need proving | Estimate before use and reconcile actual costs afterward | Lab policy documented in the README |
 
 ## Priorities
 
@@ -113,4 +121,4 @@ Current-state storage depends on the number of distinct patients, not updates; h
 
 ## Status
 
-Milestone results are recorded in the project's progress notes and summarized in the [README](../README.md#milestone-history). Architecture: [architecture.md](architecture.md).
+See the [README milestone history](../README.md#milestone-history), the [M2 implementation and smoke record](https://github.com/sirishasunkari/healthflow/commit/310e3eab4ae32dd1164eff6fe1d55b9b279b65de), and the [architecture and failure behaviors](architecture.md).
