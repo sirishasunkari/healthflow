@@ -356,3 +356,72 @@ sequenceDiagram
 **What to say:** "Processing takes up to 30 seconds but the ack must be under 200 ms, so I decouple intake from processing. The API validates the shape, records an operation as pending, puts a message on a durable Service Bus queue and returns 202 with a status URL. Workers process at their own pace and autoscale on queue length. Failures retry with backoff and land in a dead-letter queue. Delivery is at-least-once, so the worker must be idempotent, and I use the outbox pattern to avoid losing a message between the database write and the send."
 
 Follow-ups: the queue goes down, what happens to intake? Two updates for one patient processed out of order? Alternatives to polling (webhooks, SignalR, long polling)? Transfer: video upload → transcoding, order → fulfilment, report generation.
+
+## 10. Durability: transactional outbox (Planned, M2–M3)
+
+Dual-write problem: the API would write to SQL and send to Service Bus, which cannot share a transaction. A crash between them leaves an orphan Pending operation (never processed) or a message with no operation. Fix: the API writes only to SQL, in one transaction; a relay moves outbox rows to the queue.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant H as Hospital
+    participant A as API
+    participant S as SQL (one database)
+    participant R as Outbox relay
+    participant Q as Service Bus queue
+    participant W as Worker
+
+    H->>A: PUT /hospitals/H1/patients/P1 { record JSON }
+    A->>A: check shape (400 if bad)
+    A->>S: ONE transaction: INSERT Operation (Pending) + INSERT OutboxMessage (payload)
+    S-->>A: committed
+    A-->>H: 202 Accepted { operationId }
+
+    loop every second
+        R->>S: SELECT OutboxMessage WHERE SentAt IS NULL
+        S-->>R: unsent rows
+        R->>Q: send message (MessageId = operationId, body = payload)
+        Q-->>R: ack (stored durably)
+        R->>S: UPDATE OutboxMessage SET SentAt = now
+    end
+
+    Q->>W: deliver message (locked to this worker)
+    W->>S: read Operation, is it still Pending?
+    alt already done (duplicate)
+        W->>Q: complete (skip)
+    else Pending
+        W->>W: validate + process (5–30 s)
+        W->>S: ONE transaction: upsert PatientRecord (version check) + Operation = Succeeded or Failed
+        W->>Q: complete (remove message)
+    end
+
+    H->>A: GET /operations/{operationId}
+    A->>S: read Operation
+    S-->>A: Status + reasons
+    A-->>H: 200 { status: Succeeded }
+```
+
+| # | From → To | Sends | Receiver does |
+|---|---|---|---|
+| 1 | Hospital → API | `PUT …/patients/P1` + record JSON | Checks the shape; 400 if invalid |
+| 2 | API → SQL | One transaction: Operation (Pending) + OutboxMessage (payload) | Saves both or neither |
+| 3 | API → Hospital | 202 + operationId | Hospital keeps the ticket |
+| 4 | Relay → SQL | Read unsent outbox rows | Returns rows with no SentAt |
+| 5 | Relay → Queue | Message (MessageId = operationId) | Stores durably, acks |
+| 6 | Relay → SQL | Mark row sent | Crash before this → resent (duplicate) |
+| 7 | Queue → Worker | Message, locked to the worker | Worker crash → lock expires → redelivered |
+| 8 | Worker → SQL | Is the operation still Pending? | Not Pending → skip (idempotent) |
+| 9 | Worker | — | Validates and processes (5–30 s) |
+| 10 | Worker → SQL | One transaction: upsert record (version check) + Operation Succeeded/Failed | Record and status change together |
+| 11 | Worker → Queue | Complete | Message removed |
+| 12 | Hospital → API → SQL | `GET /operations/{id}` | Pending / Succeeded / Failed + reasons |
+
+| Crash point | Outcome |
+|---|---|
+| Before the PUT transaction commits | Nothing saved, no 202; hospital retries (PUT is idempotent) |
+| After commit, before 202 | Both rows exist; relay sends; hospital retry is harmless |
+| Relay crashes before sending | Row still unsent; sent next loop |
+| Relay crashes after send, before marking | Sent twice; worker skips the duplicate; Service Bus duplicate detection also drops it within its window |
+| Worker crashes mid-processing | Lock expires; message redelivered |
+
+Housekeeping: delete or archive sent outbox rows so the table stays small.

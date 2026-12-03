@@ -30,8 +30,7 @@ app.MapControllers();
 app.Run();
 
 // ---------------------------------------------------------------------------------------------
-// How this file works (summary
-)
+// How this file works (summary)
 //
 // Program.cs is the composition root: the one place where dependencies are wired together.
 // It runs once at startup. On each request, nothing here runs again; the setup is reused.

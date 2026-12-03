@@ -13,7 +13,7 @@ namespace HealthFlow.Api.Controllers;
 /// </summary>
 [ApiController]
 [Route("api/hospitals/{hospitalId}/patients/{patientId}")]
-public class PatientsController(HealthFlowDbContext db) : ControllerBase
+public class PatientsController(HealthFlowDbContext db, IConfiguration configuration) : ControllerBase
 {
     // SQL Server error numbers for a duplicate key: the unique index on (HospitalId, HospitalPatientId) rejected an insert.
     private const int UniqueIndexViolation = 2601;
@@ -81,6 +81,10 @@ public class PatientsController(HealthFlowDbContext db) : ControllerBase
         record.LastName = request.LastName!;
         record.DateOfBirth = request.DateOfBirth!.Value;
         record.UpdatedAtUtc = DateTime.UtcNow;
+
+        // Milestone 2.1 experiment: stands in for 5–30 s of real validation and enrichment, done while the caller waits.
+        var processingDelaySeconds = configuration.GetValue("Processing:DelaySeconds", 0);
+        await Task.Delay(TimeSpan.FromSeconds(processingDelaySeconds), cancellationToken);
 
         try
         {
