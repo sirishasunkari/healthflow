@@ -1,0 +1,20 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "HealthFlow.Api (personal Azure login)",
+      "type": "coreclr",
+      "request": "launch",
+      "preLaunchTask": "build-api",
+      "program": "${workspaceFolder}/HealthFlow.Api/bin/Debug/net8.0/HealthFlow.Api.dll",
+      "cwd": "${workspaceFolder}/HealthFlow.Api",
+      "env": {
+        "ASPNETCORE_ENVIRONMENT": "Development",
+        "ASPNETCORE_URLS": "http://localhost:5080",
+        "AZURE_CONFIG_DIR": "${env:USERPROFILE}\\.azure-personal"
+      },
+      "console": "integratedTerminal",
+      "stopAtEntry": false
+    }
+  ]
+}
