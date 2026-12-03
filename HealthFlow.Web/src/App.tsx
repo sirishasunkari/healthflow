@@ -35,6 +35,8 @@ export default function App() {
   const [firstName, setFirstName] = useState("Test");
   const [lastName, setLastName] = useState("Patient");
   const [dateOfBirth, setDateOfBirth] = useState("1990-01-15");
+  const [version, setVersion] = useState("1");
+  const [operationId, setOperationId] = useState("");
   const [loading, setLoading] = useState(false);
   const [result, setResult] = useState<ApiResult | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -48,7 +50,13 @@ export default function App() {
     setResult(null);
     setError(null);
     try {
-      setResult(await callApi(url, init));
+      const apiResult = await callApi(url, init);
+      setResult(apiResult);
+      // PUT returns 202 with the operation ("ticket"); keep its id for "Check status".
+      const body = apiResult.body as { operationId?: string } | null;
+      if (apiResult.status === 202 && body?.operationId) {
+        setOperationId(body.operationId);
+      }
     } catch (err) {
       setError((err as Error).message);
     } finally {
@@ -61,7 +69,7 @@ export default function App() {
     run(patientUrl, {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ firstName, lastName, dateOfBirth }),
+      body: JSON.stringify({ version: Number(version), firstName, lastName, dateOfBirth }),
     });
 
   const field = (label: string, value: string, set: (v: string) => void, type = "text") => (
@@ -86,10 +94,17 @@ export default function App() {
       {field("First name", firstName, setFirstName)}
       {field("Last name", lastName, setLastName)}
       {field("Date of birth", dateOfBirth, setDateOfBirth, "date")}
+      {field("Version (higher = newer)", version, setVersion, "number")}
 
       <button onClick={savePatient} disabled={loading}>Save (PUT)</button>{" "}
       <button onClick={() => run(patientUrl)} disabled={loading}>Load (GET)</button>{" "}
       <button onClick={() => run(listUrl)} disabled={loading}>List hospital patients</button>
+
+      <h2>Submission status</h2>
+      {field("Operation ID", operationId, setOperationId)}
+      <button onClick={() => run(`/api/operations/${encodeURIComponent(operationId)}`)} disabled={loading || !operationId}>
+        Check status
+      </button>
 
       {loading && <p>Working…</p>}
 

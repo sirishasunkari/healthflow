@@ -13,5 +13,9 @@ public class PatientRecord
     public string FirstName { get; set; } = string.Empty;
     public string LastName { get; set; } = string.Empty;
     public DateOnly DateOfBirth { get; set; }
+
+    /// <summary>The hospital's own version of this record; an older version never overwrites a newer one.</summary>
+    public int Version { get; set; }
+
     public DateTime UpdatedAtUtc { get; set; }
 }

@@ -3,21 +3,38 @@
 GET {{HealthFlow.Api_HostAddress}}/api/health
 Accept: application/json
 
-### Create (201) or update (200) a synthetic record
+### Submit (202 Accepted + operationId); processing happens later in the worker
+# @name submit
 PUT {{HealthFlow.Api_HostAddress}}/api/hospitals/H1/patients/P1
 Content-Type: application/json
 
 {
+  "version": 1,
   "firstName": "Test",
   "lastName": "Patient",
   "dateOfBirth": "1990-01-15"
 }
 
-### Read it back (200), or 404 if missing
+### Check status of the submission above (Pending → Succeeded / Failed)
+GET {{HealthFlow.Api_HostAddress}}/api/operations/{{submit.response.body.$.operationId}}
+Accept: application/json
+
+### Read the record (200 after processing, 404 before)
 GET {{HealthFlow.Api_HostAddress}}/api/hospitals/H1/patients/P1
 Accept: application/json
 
-### Validation failure (400): missing lastName and dateOfBirth
+### Business-rule failure: date of birth in the future → operation Failed with reasons
+PUT {{HealthFlow.Api_HostAddress}}/api/hospitals/H1/patients/P3
+Content-Type: application/json
+
+{
+  "version": 1,
+  "firstName": "Test",
+  "lastName": "Future",
+  "dateOfBirth": "2999-01-01"
+}
+
+### Validation failure (400): missing fields, nothing saved
 PUT {{HealthFlow.Api_HostAddress}}/api/hospitals/H1/patients/P2
 Content-Type: application/json
 
@@ -28,4 +45,3 @@ Content-Type: application/json
 ### List all patients for a hospital (200)
 GET {{HealthFlow.Api_HostAddress}}/api/hospitals/H1/patients
 Accept: application/json
-

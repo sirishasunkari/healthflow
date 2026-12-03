@@ -1,8 +1,8 @@
 using System.ComponentModel.DataAnnotations;
+using System.Text.Json;
 using HealthFlow.Api.Contracts;
 using HealthFlow.Api.Data;
 using Microsoft.AspNetCore.Mvc;
-using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
 
 namespace HealthFlow.Api.Controllers;
@@ -13,12 +13,8 @@ namespace HealthFlow.Api.Controllers;
 /// </summary>
 [ApiController]
 [Route("api/hospitals/{hospitalId}/patients/{patientId}")]
-public class PatientsController(HealthFlowDbContext db, IConfiguration configuration) : ControllerBase
+public class PatientsController(HealthFlowDbContext db) : ControllerBase
 {
-    // SQL Server error numbers for a duplicate key: the unique index on (HospitalId, HospitalPatientId) rejected an insert.
-    private const int UniqueIndexViolation = 2601;
-    private const int UniqueConstraintViolation = 2627;
-
     /// <summary>
     /// GET: 200 with the record, or 404 when this hospital has no such patient.
     /// </summary>
@@ -56,56 +52,56 @@ public class PatientsController(HealthFlowDbContext db, IConfiguration configura
     }
 
     /// <summary>
-    /// PUT (idempotent upsert): 201 when created, 200 when updated, 409 when a concurrent create won the race.
+    /// PUT (intake): fast checks only, then saves the Operation (Pending) and an Outbox message in ONE transaction
+    /// and returns 202 with the operation id. The slow processing happens later in the worker.
+    /// It never calls the queue directly (that would be a dual write).
     /// </summary>
     [HttpPut]
-    public async Task<ActionResult<PatientResponse>> Put(
+    public async Task<ActionResult<OperationResponse>> Put(
         [StringLength(50)] string hospitalId,
         [StringLength(50)] string patientId,
         UpsertPatientRequest request,
         CancellationToken cancellationToken)
     {
-        var record = await db.PatientRecords.SingleOrDefaultAsync(
-            p => p.HospitalId == hospitalId && p.HospitalPatientId == patientId,
-            cancellationToken);
-
-        var isNew = record is null;
-        // Not found: create a tracked entity (INSERT). Found: the loaded entity is tracked, so field changes become an UPDATE.
-        if (record is null)
+        var now = DateTime.UtcNow;
+        var operation = new Operation
         {
-            record = new PatientRecord { HospitalId = hospitalId, HospitalPatientId = patientId };
-            db.PatientRecords.Add(record);
-        }
+            Id = Guid.NewGuid(),
+            HospitalId = hospitalId,
+            HospitalPatientId = patientId,
+            Status = OperationStatus.Pending,
+            CreatedAtUtc = now,
+        };
 
-        record.FirstName = request.FirstName!;
-        record.LastName = request.LastName!;
-        record.DateOfBirth = request.DateOfBirth!.Value;
-        record.UpdatedAtUtc = DateTime.UtcNow;
+        var submission = new PatientSubmission(
+            operation.Id,
+            hospitalId,
+            patientId,
+            request.Version!.Value,
+            request.FirstName!,
+            request.LastName!,
+            request.DateOfBirth!.Value);
 
-        // Milestone 2.1 experiment: stands in for 5–30 s of real validation and enrichment, done while the caller waits.
-        var processingDelaySeconds = configuration.GetValue("Processing:DelaySeconds", 0);
-        await Task.Delay(TimeSpan.FromSeconds(processingDelaySeconds), cancellationToken);
-
-        try
+        db.Operations.Add(operation);
+        db.OutboxMessages.Add(new OutboxMessage
         {
-            // EF Core sends the INSERT or UPDATE in one transaction.
-            await db.SaveChangesAsync(cancellationToken);
-        }
-        // Two requests created the same new patient at once; the database kept one row and rejected this one.
-        catch (DbUpdateException ex) when (isNew && ex.InnerException is SqlException
-        {
-            Number: UniqueIndexViolation or UniqueConstraintViolation
-        })
-        {
-            return Problem(
-                statusCode: StatusCodes.Status409Conflict,
-                title: "The record was created by a concurrent request. Retry the PUT to update it.");
-        }
+            // Same id as the operation: it becomes the Service Bus MessageId, used to recognise duplicates.
+            Id = operation.Id,
+            // Groups one patient's messages so Service Bus delivers them in order, one at a time.
+            SessionId = $"{hospitalId}:{patientId}",
+            // The full submission travels in the message, so the worker needs nothing else from the API.
+            Payload = JsonSerializer.Serialize(submission),
+            CreatedAtUtc = now,
+        });
 
-        var response = PatientResponse.From(record);
-        // 201 adds a Location header pointing at the GET URL for the new record.
-        return isNew
-            ? CreatedAtAction(nameof(Get), new { hospitalId, patientId }, response)
-            : Ok(response);
+        // ONE transaction: both rows are saved, or neither.
+        await db.SaveChangesAsync(cancellationToken);
+
+        // 202 Accepted + Location: /api/operations/{id}. The hospital polls that URL for the result.
+        return AcceptedAtAction(
+            nameof(OperationsController.Get),
+            "Operations",
+            new { operationId = operation.Id },
+            OperationResponse.From(operation));
     }
 }

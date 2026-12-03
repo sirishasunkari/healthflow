@@ -488,3 +488,6 @@ HealthFlow.Web/dist/
 
 # Machine-specific npm registry
 HealthFlow.Web/.npmrc
+
+# Machine-specific API settings (e.g. Service Bus namespace)
+appsettings.Local.json

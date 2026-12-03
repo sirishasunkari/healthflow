@@ -1,9 +1,16 @@
+using Azure.Core;
+using Azure.Identity;
+using Azure.Messaging.ServiceBus;
 using HealthFlow.Api;
 using HealthFlow.Api.Data;
+using HealthFlow.Api.Messaging;
+using HealthFlow.Api.Processing;
 using Microsoft.EntityFrameworkCore;
 
 // Startup: reads appsettings*.json and launchSettings.json (port 5080, Development environment).
 var builder = WebApplication.CreateBuilder(args);
+// Machine-specific settings (e.g. your Service Bus namespace), git-ignored.
+builder.Configuration.AddJsonFile("appsettings.Local.json", optional: true, reloadOnChange: false);
 
 // DI registrations: the container creates these objects and hands them to constructors that ask for them.
 builder.Services.AddControllers();
@@ -14,7 +21,29 @@ builder.Services.AddDbContext<HealthFlowDbContext>(options =>
 builder.Services.AddProblemDetails();
 builder.Services.AddExceptionHandler<DatabaseUnavailableExceptionHandler>();
 
+// Async processing: the relay (outbox → Service Bus) and the worker (Service Bus → processing) run as background
+// services in this same process (a modular monolith). Without a namespace they are not started.
+builder.Services.AddScoped<PatientProcessor>();
+var serviceBus = builder.Configuration.GetSection("ServiceBus").Get<ServiceBusSettings>() ?? new ServiceBusSettings();
+builder.Services.AddSingleton(serviceBus);
+if (!string.IsNullOrWhiteSpace(serviceBus.FullyQualifiedNamespace))
+{
+    // Locally (Development): the az CLI login (use the personal AZURE_CONFIG_DIR). In Azure: managed identity. No keys.
+    // Not chained: on a laptop the managed identity endpoint never answers, so a chain would hang on it.
+    TokenCredential credential = builder.Environment.IsDevelopment()
+        ? new AzureCliCredential()
+        : new ManagedIdentityCredential();
+    builder.Services.AddSingleton(new ServiceBusClient(serviceBus.FullyQualifiedNamespace, credential));
+    builder.Services.AddHostedService<OutboxRelay>();
+    builder.Services.AddHostedService<PatientSubmissionWorker>();
+}
+
 var app = builder.Build();
+
+if (string.IsNullOrWhiteSpace(serviceBus.FullyQualifiedNamespace))
+{
+    app.Logger.LogWarning("ServiceBus:FullyQualifiedNamespace is not set: relay and worker are off; submissions stay Pending.");
+}
 
 // Learning shortcut: creates the database and table if missing. It cannot change an existing table; real projects use migrations.
 using (var scope = app.Services.CreateScope())

@@ -10,6 +10,10 @@ namespace HealthFlow.Api.Contracts;
 /// </summary>
 public class UpsertPatientRequest
 {
+    /// <summary>The hospital's own version of the record; higher means newer.</summary>
+    [Required, Range(1, int.MaxValue)]
+    public int? Version { get; set; }
+
     [Required, StringLength(100, MinimumLength = 1)]
     public string? FirstName { get; set; }
 
@@ -27,6 +31,7 @@ public class UpsertPatientRequest
 public record PatientResponse(
     string HospitalId,
     string PatientId,
+    int Version,
     string FirstName,
     string LastName,
     DateOnly DateOfBirth,
@@ -35,8 +40,43 @@ public record PatientResponse(
     public static PatientResponse From(PatientRecord record) => new(
         record.HospitalId,
         record.HospitalPatientId,
+        record.Version,
         record.FirstName,
         record.LastName,
         record.DateOfBirth,
         record.UpdatedAtUtc);
 }
+
+/// <summary>
+/// JSON returned by PUT (202) and GET /api/operations/{operationId}.
+/// </summary>
+public record OperationResponse(
+    Guid OperationId,
+    string HospitalId,
+    string PatientId,
+    string Status,
+    string? Errors,
+    DateTime CreatedAtUtc,
+    DateTime? CompletedAtUtc)
+{
+    public static OperationResponse From(Operation operation) => new(
+        operation.Id,
+        operation.HospitalId,
+        operation.HospitalPatientId,
+        operation.Status.ToString(),
+        operation.Errors,
+        operation.CreatedAtUtc,
+        operation.CompletedAtUtc);
+}
+
+/// <summary>
+/// The message body that travels outbox → Service Bus → worker.
+/// </summary>
+public record PatientSubmission(
+    Guid OperationId,
+    string HospitalId,
+    string PatientId,
+    int Version,
+    string FirstName,
+    string LastName,
+    DateOnly DateOfBirth);
