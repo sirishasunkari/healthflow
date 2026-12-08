@@ -1,24 +1,29 @@
 # HealthFlow architecture
 
-## Current high-level design (Milestone 2)
+[High-level design (HLD)](#high-level-design-hld) · [Low-level design (LLD)](#low-level-design-lld) · [Milestone 1 reference](#milestone-1-reference)
+
+## High-level design (HLD)
+
+### Current architecture (Milestone 2)
 
 HealthFlow accepts and processes synthetic hospital patient records. One ASP.NET Core process hosts the HTTP API, outbox relay and session worker. SQL Server LocalDB and the Azure Service Bus queue sit outside that process. LocalDB is the development database, and the recorded integration run used Azure Service Bus.
 
 ```mermaid
 flowchart TB
-    UI["Hospitals / React UI<br/>Submit · Status · Retrieve"]
+    UI["1. Hospitals / React UI<br/>Submit · Status · Retrieve"]
     subgraph Backend["One ASP.NET Core process"]
-        API["ASP.NET Core Web API<br/>Controllers + EF Core"]
-        Relay["Outbox relay<br/>Publish pending work"]
-        Worker["Session worker<br/>Consume and settle messages"]
-        Processor["Patient processor<br/>Validate and update"]
+        API["2. ASP.NET Core Web API<br/>Accept and query"]
+        Relay["4. Outbox relay<br/>Publish pending work"]
+        Worker["6. Session worker<br/>Consume and settle messages"]
+        Processor["7. Patient processor<br/>Validate and update"]
     end
-    SQL[("SQL Server LocalDB")]
-    Bus["Azure Service Bus<br/>patient-submissions queue"]
+    SQL[("3. SQL Server LocalDB")]
+    Bus["5. Azure Service Bus<br/>patient-submissions queue"]
     UI -->|"PUT and GET (Vite proxy in development)"| API
     API -.->|"202 after intake commit"| UI
     API -->|"Save intake and query committed data"| SQL
-    Relay -->|"Read unsent rows and mark sent"| SQL
+    SQL -->|"Unsent outbox rows"| Relay
+    Relay -.->|"Mark sent"| SQL
     Relay -->|"Publish"| Bus
     Bus -->|"Session-locked delivery"| Worker
     Worker --> Processor
@@ -32,17 +37,48 @@ flowchart TB
     class Bus broker
 ```
 
-- **React UI / HTTP client** sends submissions, checks operation status and reads records. [App.tsx](../HealthFlow.Web/src/App.tsx) · [Vite proxy](../HealthFlow.Web/vite.config.ts)
-- **HTTP API** validates request shape, persists intake, returns 202 and serves read-only SQL queries. The health route checks HTTP liveness. [PatientsController](../HealthFlow.Api/Controllers/PatientsController.cs) · [OperationsController](../HealthFlow.Api/Controllers/OperationsController.cs) · [HealthController](../HealthFlow.Api/Controllers/HealthController.cs)
-- **Outbox relay** polls SQL for unsent rows and writes the sent timestamp after the broker acknowledges publication. [OutboxRelay](../HealthFlow.Api/Messaging/OutboxRelay.cs)
-- **Session worker** receives locked messages, creates a scope per delivery and explicitly completes or abandons each message. [PatientSubmissionWorker](../HealthFlow.Api/Messaging/PatientSubmissionWorker.cs)
-- **Patient processor** checks operation status, validates business rules and applies a versioned upsert in the final SQL transaction. [PatientProcessor](../HealthFlow.Api/Processing/PatientProcessor.cs)
-- **SQL Server** holds the acceptance ticket, durable message payload and latest record version. [HealthFlowDbContext](../HealthFlow.Api/Data/HealthFlowDbContext.cs)
-- **Service Bus** buffers deliveries on a session-enabled queue. The worker handles one callback per session in broker delivery order, with up to eight sessions concurrently. [ServiceBusSettings](../HealthFlow.Api/Messaging/ServiceBusSettings.cs) · [PatientSubmissionWorker](../HealthFlow.Api/Messaging/PatientSubmissionWorker.cs)
+Follow boxes 1–7 for a submission. Status checks and patient reads use boxes 1–3.
 
-## Execution flows
+1. **Hospitals / React UI.** Submit a record, check operation status or read a patient record. [App.tsx](../HealthFlow.Web/src/App.tsx) · [Vite proxy](../HealthFlow.Web/vite.config.ts)
+2. **ASP.NET Core Web API.** Validate the request and return 202 after SQL commits intake. Serve status and patient reads from SQL. The health route checks HTTP liveness. [PatientsController](../HealthFlow.Api/Controllers/PatientsController.cs) · [OperationsController](../HealthFlow.Api/Controllers/OperationsController.cs) · [HealthController](../HealthFlow.Api/Controllers/HealthController.cs)
+3. **SQL Server LocalDB.** Store the operation ticket, outbox message and latest committed patient version. [HealthFlowDbContext](../HealthFlow.Api/Data/HealthFlowDbContext.cs)
+4. **Outbox relay.** Read unsent rows from box 3, publish them to box 5 and mark each row sent after acknowledgement. [OutboxRelay](../HealthFlow.Api/Messaging/OutboxRelay.cs)
+5. **Azure Service Bus.** Buffer messages and deliver them under a patient session lock. [ServiceBusSettings](../HealthFlow.Api/Messaging/ServiceBusSettings.cs)
+6. **Session worker.** Receive one callback per session, with up to eight concurrent sessions. Call box 7 and complete or abandon the delivery. [PatientSubmissionWorker](../HealthFlow.Api/Messaging/PatientSubmissionWorker.cs)
+7. **Patient processor.** Check operation status, validate the patient record and commit the result to box 3. [PatientProcessor](../HealthFlow.Api/Processing/PatientProcessor.cs)
 
-### Submit a patient update
+### Worker deployment
+
+Today `Program.cs` starts the relay and worker in the API host when the Service Bus namespace is configured. API and worker therefore share a release, process lifecycle and compute resources. The current HLD above shows this topology.
+
+#### Proposed independent worker
+
+```mermaid
+flowchart LR
+    Client["HTTP client"] --> API["API deployment"]
+    subgraph WH["Independent worker deployment (proposed)"]
+        Relay["Outbox relay"]
+        Consumer["Session worker and patient processor"]
+    end
+    DB[("Shared SQL Server")]
+    Bus["Azure Service Bus"]
+    API -->|"Intake, status and reads"| DB
+    Relay -->|"Read outbox and mark sent"| DB
+    Relay -->|"Publish"| Bus
+    Bus -->|"Deliver"| Consumer
+    Consumer -->|"Settle"| Bus
+    Consumer -->|"Commit result and status"| DB
+```
+
+This proposal places both background services in the worker deployment and initially shares SQL and the message contract with the API. One relay can run with the initial worker instance. Before adding replicas, define how relay ownership works so multiple instances do not publish the same rows concurrently. Use queue age, processing contention or a separate release cadence to decide whether the split is worth the added deployment and monitoring work.
+
+## Low-level design (LLD)
+
+### Execution flows
+
+Each sequence has its own step numbers.
+
+#### Submit a patient update
 
 ```mermaid
 sequenceDiagram
@@ -53,22 +89,23 @@ sequenceDiagram
     participant Q as Service Bus
     participant W as Session worker
     participant P as PatientProcessor
-    C->>A: PUT /api/hospitals/{hospitalId}/patients/{patientId}
+    C->>A: 1. PUT /api/hospitals/{hospitalId}/patients/{patientId}
     Note over C,A: ASP.NET Core validates request shape before Put
     rect rgb(227, 240, 253)
-        Note over A,S: SQL transaction 1 — acceptance
+        Note over A,S: 2. SQL transaction 1 — acceptance
         A->>S: SaveChangesAsync inserts Pending operation and outbox row
         S-->>A: Commit both rows
     end
-    A-->>C: 202 Accepted, operation body and Location status URL
-    R->>S: Read unsent outbox rows
+    A-->>C: 3. 202 Accepted with operation body and Location
+    R->>S: 4. Read unsent outbox rows
     R->>Q: Send JSON with operation MessageId and patient SessionId
     Q-->>R: Send acknowledged
     Note over R,W: After publish, delivery and the sent marker can race
     R->>S: Save SentAtUtc separately
-    Q->>W: Deliver with session lock
+    Q->>W: 5. Deliver with session lock
     W->>P: Deserialize payload and call scoped processor
     P->>S: Look up operation
+    Note over S,P: 6. Process only if Pending
     alt Operation is Pending
         P->>P: Simulate work and validate date of birth
         rect rgb(227, 240, 253)
@@ -86,34 +123,40 @@ sequenceDiagram
         P->>P: Log and skip
     end
     P-->>W: Return
-    W->>Q: Complete delivery
+    W->>Q: 7. Complete delivery
 ```
 
-- **Intake.** Invalid request shape returns 400. A successful PUT returns an `OperationResponse` with `operationId` and a `Location` generated for `GET /api/operations/{operationId}`. SQL must be available to accept work. The relay can see the rows as soon as intake commits, independently of when the client receives 202.
-- **Relay.** Each pass reads up to 50 unsent rows ordered by `CreatedAtUtc` and waits about one second between passes. `MessageId` is the operation GUID and `SessionId` is `hospitalId:patientId`. Publishing and saving `SentAtUtc` are separate operations.
-- **Processing.** The simulated delay is five seconds in Development and occurs before transaction 2. A future date of birth produces `Failed`. A valid equal or older version leaves the record untouched and completes `Succeeded`. The version rule handles updates that arrive out of source-version order.
+1. **Validate.** ASP.NET Core returns 400 for invalid request shape before `Put` runs.
+2. **Commit acceptance.** One SQL transaction saves both the Pending operation and the serialized outbox row. SQL must be available to accept work.
+3. **Acknowledge.** The API returns 202 with the operation ID and `Location: /api/operations/{operationId}`. The relay can see the committed rows regardless of when the client receives the response.
+4. **Publish.** The relay reads up to 50 rows ordered by `CreatedAtUtc` and waits about one second between passes. It sends the operation GUID as `MessageId` and `hospitalId:patientId` as `SessionId`, then saves `SentAtUtc` separately.
+5. **Receive.** Service Bus delivers under a session lock. The worker deserializes the message and calls the processor in a new scope. Delivery can begin before the relay saves `SentAtUtc`.
+6. **Commit processing.** The processor skips missing or terminal operations. For Pending operations, the simulated five-second delay in Development runs before the second SQL transaction. That transaction commits either the valid upsert and `Succeeded`, or `Failed` with a reason such as a future birth date. Valid equal or older versions complete `Succeeded` without changing the stored row.
+7. **Settle.** The worker completes the message after the processor returns. On an exception it attempts to abandon the delivery.
 
-### Check operation status
+#### Check operation status
 
 ```mermaid
 sequenceDiagram
     actor C as Client
     participant A as OperationsController.Get
     participant S as SQL Server
-    C->>A: GET /api/operations/{operationId}
-    A->>S: Query Operations by GUID without tracking
+    C->>A: 1. GET /api/operations/{operationId}
+    A->>S: 2. Query Operations by GUID without tracking
     alt Ticket exists
         S-->>A: Operation row
-        A-->>C: 200 with Pending, Succeeded or Failed and errors if present
+        A-->>C: 3. Return 200 with operation status
     else Unknown operation
         S-->>A: No row
-        A-->>C: 404 Not Found
+        A-->>C: 3. Return 404 Not Found
     end
 ```
 
-The UI checks status on demand. An operation reports the outcome of one submission, including a valid submission superseded by an equal or newer stored version.
+1. **Request status.** The UI checks the operation URL on demand.
+2. **Read the ticket.** The controller queries SQL by operation ID.
+3. **Return the outcome.** A known ticket returns 200 with `Pending`, `Succeeded` or `Failed`, plus errors when present. An unknown ticket returns 404.
 
-### Read patient records
+#### Read patient records
 
 ```mermaid
 sequenceDiagram
@@ -121,21 +164,23 @@ sequenceDiagram
     participant A as PatientsController
     participant S as SQL Server
     alt GET /api/hospitals/{hospitalId}/patients/{patientId}
-        C->>A: Request one patient
-        A->>S: Query by hospital and patient ID without tracking
+        C->>A: 1. Request one patient
+        A->>S: 2. Query by hospital and patient ID without tracking
         S-->>A: Committed row or no match
-        A-->>C: 200 with PatientResponse or 404
+        A-->>C: 3. Return 200 with PatientResponse or 404
     else GET /api/hospitals/{hospitalId}/patients
-        C->>A: Request hospital records
-        A->>S: Query by hospital ID without tracking
+        C->>A: 1. Request hospital records
+        A->>S: 2. Query by hospital ID without tracking
         S-->>A: Committed rows
-        A-->>C: 200 with an array, empty when no rows match
+        A-->>C: 3. Return 200 with an array
     end
 ```
 
-Patient reads can return an earlier committed version while an update is pending. The list is unpaginated. `GET /api/health` returns app name, health string and UTC time and exercises only the HTTP handler.
+1. **Request records.** Choose the route for one patient or the hospital list.
+2. **Read committed data.** SQL may still contain an earlier version while an update is pending.
+3. **Return records.** A single read returns 200 or 404. A list always returns 200 when the query succeeds, with an unpaginated array that may be empty.
 
-## Low-level design (Milestone 2)
+`GET /api/health` returns app name, health string and UTC time and exercises only the HTTP handler.
 
 ### SQL schema
 
@@ -249,31 +294,6 @@ The worker depends on the processor through a per-message DI scope. The processo
 | Extra application instances | Each instance starts a relay. The current relay has no row-claim protocol, so concurrent publishers may duplicate sends. Validate ordering, replay and locking before scaling. |
 
 The [Milestone 2 implementation commit](https://github.com/sirishasunkari/healthflow/commit/310e3eab4ae32dd1164eff6fe1d55b9b279b65de) records a Service Bus smoke run: about 12 ms acknowledgment and about 6 s to Succeeded, v3 retained after v2, future birth date ended Failed. These are individual observations. Failure injection, repeat-delivery testing, load percentiles and production SLOs still need evidence.
-
-## Current and proposed worker deployment
-
-Today `Program.cs` starts the relay and worker in the API host when the Service Bus namespace is configured. API and worker therefore share a release, process lifecycle and compute resources. The current HLD above shows this topology.
-
-### Proposed independent worker
-
-```mermaid
-flowchart LR
-    Client["HTTP client"] --> API["API deployment"]
-    subgraph WH["Independent worker deployment (proposed)"]
-        Relay["Outbox relay"]
-        Consumer["Session worker and patient processor"]
-    end
-    DB[("Shared SQL Server")]
-    Bus["Azure Service Bus"]
-    API -->|"Intake, status and reads"| DB
-    Relay -->|"Read outbox and mark sent"| DB
-    Relay -->|"Publish"| Bus
-    Bus -->|"Deliver"| Consumer
-    Consumer -->|"Settle"| Bus
-    Consumer -->|"Commit result and status"| DB
-```
-
-This proposal places both background services in the worker deployment and initially shares SQL and the message contract with the API. One relay can run with the initial worker instance. Before adding replicas, define how relay ownership works so multiple instances do not publish the same rows concurrently. Use queue age, processing contention or a separate release cadence to decide whether the split is worth the added deployment and monitoring work.
 
 ## Implemented and pending
 
